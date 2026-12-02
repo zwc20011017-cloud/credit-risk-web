@@ -412,7 +412,7 @@ with tab_eda:
         p = BASE / "charts" / f"{img}.png"
         if p.exists():
             if img == "01_class_balance":
-                _, target_chart, _ = st.columns([1, 8, 1], gap=None)
+                _, target_chart, _ = st.columns([2, 6, 2], gap=None)
                 with target_chart:
                     st.image(str(p), width="stretch")
             else:
