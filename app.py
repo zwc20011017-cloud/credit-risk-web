@@ -411,4 +411,9 @@ with tab_eda:
         st.markdown(guide)
         p = BASE / "charts" / f"{img}.png"
         if p.exists():
-            st.image(str(p), width="stretch")
+            if img == "01_class_balance":
+                _, target_chart, _ = st.columns([1, 8, 1], gap=None)
+                with target_chart:
+                    st.image(str(p), width="stretch")
+            else:
+                st.image(str(p), width="stretch")
