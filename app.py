@@ -50,6 +50,27 @@ st.caption(f"Model: **{meta['best_model']}** · hold-out ROC-AUC "
 
 tab_pred, tab_perf, tab_eda = st.tabs(["🔮 Predict", "📊 Model performance", "🔍 Data insights"])
 
+# Shared definitions keep both explanation pages consistent.
+ORIGINAL_FEATURES = [
+    ("rev_util", "Revolving credit utilisation: outstanding revolving balances divided by credit limits.", "Ratio: 0.40 = 40%; 1.00 = 100%", "Retained"),
+    ("age", "Age of the borrower.", "Years", "Retained"),
+    ("late_30_59", "Historical number of times a payment was 30–59 days past due, but not worse.", "Count", "Retained"),
+    ("debt_ratio", "Monthly debt obligations divided by monthly income; a measure of debt burden.", "Ratio: 0.35 = 35%", "Retained"),
+    ("monthly_inc", "Reported monthly income of the borrower.", "US dollars per month", "Retained"),
+    ("open_credit", "Number of open revolving credit lines and installment loans.", "Count of accounts / loans", "Retained"),
+    ("late_90", "Historical number of times a payment was at least 90 days past due.", "Count", "Retained"),
+    ("real_estate", "Number of real-estate loans or credit lines, including mortgages and home-equity lines.", "Count", "Excluded from the final model"),
+    ("late_60_89", "Historical number of times a payment was 60–89 days past due, but not worse.", "Count", "Retained"),
+    ("dependents", "Number of people supported by the borrower, excluding the borrower.", "Count of dependents", "Retained"),
+]
+
+ENGINEERED_FEATURES = [
+    ("total_late", "late_30_59 + late_60_89 + late_90, after processing", "Summarises historical delinquency across the three severity categories; not a verified count of distinct events."),
+    ("income_per_person", "Processed monthly_inc ÷ (dependents + 1)", "Income adjusted for the number of people supported. Example: 6,000 USD ÷ (2 + 1) = 2,000 USD. This is a proxy, not verified household per-capita income."),
+    ("income_missing", "1 if reported monthly_inc ≤ 0; otherwise 0", "Flags zero / non-positive reported income. A value of 1 does not by itself establish that the original cell was blank."),
+    ("late_code_flag", "1 if any original late-payment count equals 96 or 98; otherwise 0", "Preserves the presence of a suspected special code when that count is set to 0. Treating 96/98 as special codes is a project modeling assumption."),
+]
+
 # ------------------------------------------------------------------ PREDICT TAB
 with tab_pred:
     st.subheader("Enter the applicant's details")
@@ -148,17 +169,137 @@ with tab_pred:
 
 # ------------------------------------------------------------------ PERFORMANCE TAB
 with tab_perf:
+    st.subheader("Evaluation overview")
+    p1, p2, p3, p4 = st.columns(4)
+    p1.metric("Training records", f"{meta['train_rows']:,}")
+    p2.metric("Hold-out records", f"{meta['test_rows']:,}")
+    p3.metric("Gradient Boosting ROC-AUC", f"{meta['best_metrics']['ROC-AUC']:.4f}")
+    p4.metric("Gradient Boosting accuracy", f"{meta['best_metrics']['Accuracy']:.1%}")
+    st.info("**What is predicted?** `dlq_2yrs`: **0 = no serious delinquency**; "
+            "**1 = serious delinquency (90+ days past due) within the next two years**. "
+            "'Default' in the figures is shorthand for this outcome, not necessarily bankruptcy. "
+            "For classification results below, a predicted probability **≥ 0.50 is labelled 1**; "
+            "a probability **< 0.50 is labelled 0**.")
+
+    with st.expander("How the evaluation was performed"):
+        st.write(f"The {meta['clean_rows']:,} retained records were split into "
+                 f"**{meta['train_rows']:,} training records (80%)** and "
+                 f"**{meta['test_rows']:,} hold-out records (20%)**, preserving the class proportions "
+                 "with a stratified split (random seed 42). Five-fold stratified cross-validation "
+                 "runs inside the training portion: each round fits on four folds and evaluates on the remaining fold.")
+        st.write("The comparison contains **seven classifier types plus two tuned configurations**. "
+                 "For tuned rows, CV AUC is the best setting's score from the parameter search; "
+                 "it is not a separate nested cross-validation estimate. All hold-out classification "
+                 "metrics use a threshold of 0.50; ROC-AUC uses the continuous risk scores.")
+        st.write("The saved workflow ranked the models by hold-out ROC-AUC, so this hold-out "
+                 "comparison influenced model selection. These are internal benchmark results; "
+                 "a new untouched sample would provide independent confirmation. Small differences "
+                 "between models do not establish a statistically reliable advantage.")
+        st.caption("The benchmark is approximately 50/50 balanced. Its precision, accuracy and "
+                   "predicted probabilities should not be assumed to transfer unchanged to a lending "
+                   "population with a different event rate. No external Freddie Mac validation is shown here.")
+
+    st.subheader("Metric definitions")
+    st.caption("Rows define the measures used in the table and figures. Except for the CV statistics, "
+               "the reported results use the hold-out records. A metric is an evaluation measure; "
+               "a feature is an input such as income or payment history.")
+    metric_definitions = [
+        ("ROC-AUC", "Area under the ROC curve: how well the scores rank event records above non-event records across thresholds.", "0.50 = no ranking ability; 1.00 = perfect ranking on this sample. AUC 0.859 is not 85.9% classification accuracy."),
+        ("CV AUC (mean)", "Average ROC-AUC over the five validation folds within the training portion.", "Higher is better for ranking on these folds. It is the same AUC measure, evaluated with a different sampling procedure."),
+        ("CV AUC (std)", "Standard deviation of the five fold AUC scores.", "A smaller value means less variation across these folds. It is not a confidence interval or a guarantee of future stability."),
+        ("Accuracy", "Correct predictions, for both classes, divided by all evaluated records.", "At threshold 0.50, 0.777 means about 77.7% of these records were classified correctly."),
+        ("Precision", "Actual event records divided by all records flagged as class 1.", "Of the records flagged as high risk, how many actually had the event? Higher means fewer false alarms among flagged records."),
+        ("Recall / sensitivity", "Event records correctly flagged divided by all actual event records.", "Of the records that had serious delinquency, how many did the model catch? Higher means fewer missed events."),
+        ("F1", "Harmonic mean of precision and recall: 2 × precision × recall ÷ (precision + recall).", "Balances these two measures equally. It does not use true negatives or the financial cost of mistakes."),
+        ("Decision threshold", "Cut-off used to turn a predicted event probability into class 0 or class 1.", "At 0.50, a score of 0.60 is flagged and 0.40 is not. Changing the cut-off changes classification metrics, not the ROC-AUC of the same scores."),
+    ]
+    st.table(pd.DataFrame(metric_definitions, columns=["Metric / term", "Definition", "How to interpret it"]))
+
     st.subheader("Model comparison (hold-out test set)")
-    show = comp.drop(columns=["CV AUC (std)", "Train time (s)"]).round(4)
+    st.caption("Rows = model configurations. Columns = the metrics defined above. "
+               "CV columns summarise training-fold validation; the other metrics use the hold-out portion. "
+               "Rows are ordered by hold-out ROC-AUC. In the shaded columns, darker blue means a "
+               "higher score within that column; colour does not represent outcome class 0 or 1.")
+    show = comp.drop(columns=["Train time (s)"]).round(4)
     st.dataframe(show.style.background_gradient(cmap="YlGnBu", subset=["Accuracy", "Precision", "Recall", "F1", "ROC-AUC"]),
-                 use_container_width=True, hide_index=True)
-    c1, c2 = st.columns(2)
-    for col, img in [(c1, "06_model_comparison_bar"), (c2, "08_roc_curves"),
-                     (c1, "07_model_metric_heatmap"), (c2, "11_feature_importance"),
-                     (c1, "09_confusion_matrix"), (c2, "12_threshold_tradeoff")]:
+                 width="stretch", hide_index=True)
+    with st.expander("What do the model names mean?"):
+        model_definitions = [
+            ("Logistic Regression", "Fits an additive relationship between the input features and the log-odds of the event; a useful conventional statistical reference."),
+            ("K-Nearest Neighbors", "Estimates risk using nearby training records in the scaled feature space."),
+            ("Decision Tree", "Uses a sequence of feature-based splitting rules to divide records into risk groups."),
+            ("Random Forest", "Fits many randomised trees on bootstrap samples and averages their probability predictions."),
+            ("Extra Trees", "Averages many trees with more randomised split thresholds; this configuration uses the full training sample for each tree."),
+            ("Gradient Boosting", "Adds trees sequentially, with each new tree working to reduce the current model's loss."),
+            ("Hist Gradient Boosting", "Uses histogram-based feature bins to make tree boosting more computationally efficient."),
+            ("(tuned)", "A parameter-search configuration of the named classifier, selected using five-fold CV on the training portion; not a new classifier family."),
+        ]
+        st.table(pd.DataFrame(model_definitions, columns=["Name", "Meaning"]))
+
+    st.divider()
+    st.subheader("Charts and reading guides")
+    st.caption("Colours have a different meaning in each figure. Each guide explains the axes, "
+               "legend and numbers for that particular chart.")
+    performance_guides = [
+        ("06_model_comparison_bar", "1. Comparing models across metrics", """
+**X-axis:** model configurations, ordered by hold-out ROC-AUC. Each group contains five bars for the same model.  
+**Y-axis:** metric score. The display starts at **0.50**, so small differences can look larger than they are.  
+**Colours:** purple = accuracy; blue = precision; teal = recall; green = F1; yellow = ROC-AUC. These colours identify metrics, not outcome classes.  
+**How to read it:** compare bars of the **same colour** across models. Gradient Boosting has AUC about **0.859** and accuracy about **0.777**. A higher yellow bar than purple bar does not mean AUC and accuracy measure the same thing; there is no single model that leads on every metric.
+"""),
+        ("08_roc_curves", "2. ROC curves: ranking ability", """
+**X-axis:** false positive rate = false alarms ÷ all actual class-0 records.  
+**Y-axis:** true positive rate (recall) = caught events ÷ all actual class-1 records. Each point corresponds to a different decision threshold.  
+**Colours:** each coloured line represents the model named in the legend. The **black dashed diagonal** represents no ranking ability (AUC = 0.50); it is a reference line, not a fitted baseline model.  
+**How to read it:** a curve closer to the top-left gives more recall for a given false positive rate. A point at **X = 0.20, Y = 0.75** means catching 75% of actual events while falsely flagging 20% of actual non-events. The models' curves overlap substantially.  
+**What AUC means:** about **0.859** means an event record receives a higher score than a non-event record in about **85.9% of randomly selected event/non-event pairs**, with ties counted as half. It does not show whether the predicted probabilities are calibrated.
+"""),
+        ("07_model_metric_heatmap", "3. Model × metric heatmap", """
+**X-axis:** accuracy, precision, recall, F1 and ROC-AUC. **Y-axis:** model configurations.  
+**Each cell:** the row model's hold-out value for the column metric, rounded to three decimal places. For example, **0.768 recall** means about 76.8% of actual events were caught at threshold 0.50.  
+**Colours:** pale yellow/green = lower scores; dark blue = higher scores, using the common scale beside the chart. These colours do not indicate class 0/1, and this is **not a feature-correlation heatmap**.  
+**How to read it:** compare down a single metric column. Several AUC cells round to **0.859**, so consult the four-decimal table for small numerical differences; rounding and small score differences do not establish that one model is reliably superior.
+"""),
+        ("11_feature_importance", "4. Permutation importance: which inputs the saved pipeline relies on", """
+**Y-axis:** original input features, using the friendly names defined below. **X-axis:** average **drop in hold-out ROC-AUC** after randomly shuffling one raw input column while keeping the fitted pipeline unchanged.  
+**Colours / marks:** orange bars = mean AUC drop across **10 shuffles**; black error bars = **± one standard deviation** across those shuffles. They are not confidence intervals or cross-validation error bars.  
+**How to read it:** a utilisation bar near **0.077** means the AUC falls by about **0.077 AUC units** when utilisation is shuffled (roughly 0.859 to 0.782 on average). It does not mean utilisation explains 7.7% of defaults. Longer bars indicate greater reliance in this particular pipeline, not causation or whether increasing a feature raises risk.  
+**Important detail:** shuffling a raw input also changes derived features calculated from it. For example, shuffling income also changes `income_per_person` and may change `income_missing`. The four derived features are therefore **not ranked separately** in this figure. Correlated inputs can share predictive information.  
+**Why is real estate zero?** `real_estate` is removed inside the saved pipeline, so shuffling it cannot affect predictions. Its zero bar is a consequence of that exclusion and does not prove the feature is intrinsically uninformative.
+"""),
+        ("09_confusion_matrix", "5. Confusion matrix: correct decisions and errors", """
+**X-axis:** predicted label. **Y-axis:** observed (true) label. In both axes, **No default = 0** and **Default = 1** refer to the serious-delinquency target defined above. The decision threshold is **0.50**.  
+**Colours / numbers:** darker blue means a larger **record count**. The numbers are counts, not percentages or predicted probabilities.  
+**Read the four cells:** **1,313 true negatives** = correctly unflagged non-events (top-left); **359 false positives** = non-events incorrectly flagged (top-right); **387 false negatives** = actual events missed (bottom-left); **1,284 true positives** = actual events caught (bottom-right).  
+**How to read it:** the diagonal contains correct classifications. Accuracy is **(1,313 + 1,284) ÷ 3,343 ≈ 77.7%**. Precision is **1,284 ÷ (1,284 + 359) ≈ 78.1%**; recall is **1,284 ÷ (1,284 + 387) ≈ 76.8%**. Whether false alarms or missed events matter more depends on the lending decision and its costs.
+"""),
+        ("12_threshold_tradeoff", "6. Decision threshold: precision–recall trade-off", """
+**X-axis:** decision threshold, from **0.10 to 0.90**. A record is flagged as class 1 when its score is at least this cut-off. **Y-axis:** the metric value, expressed between 0 and 1; this display starts around 0.25.  
+**Colours:** blue = precision; orange = recall; green = F1. The **black dashed vertical line at 0.50** marks the threshold used for the comparison table and confusion matrix.  
+**How to read it:** lowering the threshold flags more records, increasing recall while also allowing more false alarms; precision can decrease. Raising it flags fewer records, reducing recall and often increasing precision. At **0.50**, precision is about **0.781**, recall **0.768** and F1 **0.775**.  
+**Choosing a cut-off:** this figure is a descriptive sweep on the hold-out sample, not evidence of a validated optimal threshold. Select any operational threshold using training-fold validation or a separate validation set, considering missed-event costs and review capacity, then evaluate it on new untouched data. Changing the threshold does not change the ROC-AUC of the existing risk scores.
+"""),
+    ]
+    for img, title, guide in performance_guides:
+        st.subheader(title)
+        st.markdown(guide)
+        if img == "11_feature_importance":
+            with st.expander("Feature definitions: chart labels, original inputs and added features"):
+                st.caption("Rows map the chart's friendly labels to the original columns. "
+                           "Ratios use decimal units: utilisation 0.40 = 40%; debt ratio 0.35 = 35%. "
+                           "Historical late counts describe past payment behaviour, not future outcomes.")
+                feature_rows = [(cu.LABELS[name], name, meaning, unit)
+                                for name, meaning, unit, _ in ORIGINAL_FEATURES]
+                st.table(pd.DataFrame(feature_rows, columns=["Chart label", "Original feature", "Definition", "Unit / example"]))
+                st.write("**Added features inside the pipeline:** the final classifier receives "
+                         "**10 original − 1 excluded + 4 added = 13 inputs**. These added features "
+                         "are included in predictions but have no separate bars in this raw-input permutation chart.")
+                st.table(pd.DataFrame(ENGINEERED_FEATURES, columns=["Added feature", "Definition / formula", "Interpretation"]))
+                st.caption("For `income_missing` and `late_code_flag`, 1 means the stated condition "
+                           "is present and 0 means it is absent. These are input flags, not the outcome label.")
         p = BASE / "charts" / f"{img}.png"
         if p.exists():
-            col.image(str(p), use_container_width=True)
+            st.image(str(p), width="stretch")
 
 # ------------------------------------------------------------------ EDA TAB
 with tab_eda:
@@ -197,32 +338,14 @@ with tab_eda:
     st.subheader("Feature dictionary: 10 original features")
     st.caption("Rows are input features; columns explain their meaning, units and use in the saved model. "
                "The three historical late-payment features describe past behaviour; `dlq_2yrs` describes the future outcome.")
-    original_features = [
-        ("rev_util", "Revolving credit utilisation: outstanding revolving balances divided by credit limits.", "Ratio: 0.40 = 40%; 1.00 = 100%", "Retained"),
-        ("age", "Age of the borrower.", "Years", "Retained"),
-        ("late_30_59", "Historical number of times a payment was 30–59 days past due, but not worse.", "Count", "Retained"),
-        ("debt_ratio", "Monthly debt obligations divided by monthly income; a measure of debt burden.", "Ratio: 0.35 = 35%", "Retained"),
-        ("monthly_inc", "Reported monthly income of the borrower.", "US dollars per month", "Retained"),
-        ("open_credit", "Number of open revolving credit lines and installment loans.", "Count of accounts / loans", "Retained"),
-        ("late_90", "Historical number of times a payment was at least 90 days past due.", "Count", "Retained"),
-        ("real_estate", "Number of real-estate loans or credit lines, including mortgages and home-equity lines.", "Count", "Excluded from the final model"),
-        ("late_60_89", "Historical number of times a payment was 60–89 days past due, but not worse.", "Count", "Retained"),
-        ("dependents", "Number of people supported by the borrower, excluding the borrower.", "Count of dependents", "Retained"),
-    ]
-    st.table(pd.DataFrame(original_features, columns=["Feature", "Meaning", "Unit / example", "Model use"]))
+    st.table(pd.DataFrame(ORIGINAL_FEATURES, columns=["Feature", "Meaning", "Unit / example", "Model use"]))
 
     st.subheader("Feature engineering: 4 added features, 13 final inputs")
     st.write("The saved pipeline adds **4 features** and removes **1 original feature** (`real_estate`): "
              "**10 − 1 + 4 = 13 final model inputs**. The target is not included in this count.")
     st.caption("Rows are derived features. Formulas use the processed inputs: the three late counts are "
                "neutralised for codes 96/98 and capped at 15 each; monthly income is capped at $30,000.")
-    engineered_features = [
-        ("total_late", "late_30_59 + late_60_89 + late_90, after processing", "Summarises historical delinquency across the three severity categories; not a verified count of distinct events."),
-        ("income_per_person", "Processed monthly_inc ÷ (dependents + 1)", "Income adjusted for the number of people supported. Example: $6,000 ÷ (2 + 1) = $2,000. This is a proxy, not verified household per-capita income."),
-        ("income_missing", "1 if reported monthly_inc ≤ 0; otherwise 0", "Flags zero / non-positive reported income. A value of 1 does not by itself establish that the original cell was blank."),
-        ("late_code_flag", "1 if any original late-payment count equals 96 or 98; otherwise 0", "Preserves the presence of a suspected special code when that count is set to 0. Treating 96/98 as special codes is a project modeling assumption."),
-    ]
-    st.table(pd.DataFrame(engineered_features, columns=["Added feature", "Definition / formula", "Interpretation"]))
+    st.table(pd.DataFrame(ENGINEERED_FEATURES, columns=["Added feature", "Definition / formula", "Interpretation"]))
     st.caption("For the two binary flags above, **1 means the condition is present** and **0 means it is absent**. "
                "These flag values are different from the outcome label 0/1.")
 
